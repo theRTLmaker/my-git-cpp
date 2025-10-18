@@ -1,6 +1,8 @@
 #include <iostream>
 #include <filesystem>
 #include <fstream>
+#include <iostream>
+#include <sstream>
 #include <string>
 // To handle the CLI
 #include <string_view>
@@ -8,6 +10,9 @@
 #include <vector>
 // To compress and decompress blobs
 #include <zlib.h>
+// For SHA's handling
+#include <stdexcept>
+#include <openssl/sha.h>
 
 namespace fs = std::filesystem;
 
@@ -41,6 +46,21 @@ CommandLine parse_args(int argc, char* argv[]) {
 
         if (cmd.option != "-p") {
             throw std::runtime_error("Unknown option for cat-file: " + std::string(cmd.option));
+        }
+    } else if (cmd.command == "hash-object") {
+        if (!(3 <= argc && argc <= 4)) {
+            throw std::runtime_error("Usage: my-git-cpp hash-object [-w] <filename>");
+        }
+
+        if (argc == 3) {
+            cmd.arg = argv[2];
+        } else {
+            cmd.option = argv[2];
+            cmd.arg = argv[3];
+
+            if (cmd.option != "-w") {
+                throw std::runtime_error("Unknown option for hash-object: " + std::string(cmd.option));
+            }
         }
     } else {
         throw std::runtime_error("Unknown command: " + std::string(cmd.command));
@@ -117,6 +137,76 @@ std::vector<unsigned char> decompress_file(const std::vector<unsigned char>& com
     return output;
 }
 
+std::vector<unsigned char> compress_file(const std::vector<unsigned char>& file) {
+    z_stream zs{};
+    if (deflateInit(&zs, Z_BEST_COMPRESSION) != Z_OK) {
+        throw std::runtime_error("Error: deflateInit failed");
+    }
+
+    zs.next_in = const_cast<Bytef*>(reinterpret_cast<const Bytef*>(file.data()));
+    zs.avail_in = file.size();
+
+    std::vector<unsigned char> output;
+    output.resize(compressBound(file.size()));
+
+    zs.next_out = output.data();
+    zs.avail_out = output.size();
+
+    int ret = deflate(&zs, Z_FINISH);
+    if (ret != Z_STREAM_END) {
+        deflateEnd(&zs);
+        throw std::runtime_error("Error: deflate failed");
+    }
+
+    output.resize(output.size() - zs.avail_out);
+    deflateEnd(&zs);
+
+    return output;
+}
+
+std::vector<unsigned char> git_blob_buffer(const std::vector<unsigned char>& content) {
+    std::ostringstream header;
+    header << "blob " << content.size() << '\0';
+    std::string header_str = header.str();
+
+    std::vector<unsigned char> full;
+    full.reserve(header_str.size() + content.size());
+    full.insert(full.end(), header_str.begin(), header_str.end());
+    full.insert(full.end(), content.begin(), content.end());
+
+    return full;
+}
+
+std::string sha1_hex(const std::vector<unsigned char>& data) {
+    unsigned char hash[SHA_DIGEST_LENGTH];
+    SHA1(data.data(), data.size(), hash);
+
+    std::ostringstream out;
+    for (unsigned char c : hash) {
+        out << std::hex << std::setw(2) << std::setfill('0') << static_cast<int>(c);
+    }
+    return out.str();
+}
+
+void write_git_object(const std::string& hash, const std::vector<unsigned char>& compressed_file) {
+    fs::path git_dir = ".git/objects";
+    fs::path object_dir = git_dir / hash.substr(0, 2);
+    fs::path object_file = object_dir / hash.substr(2);
+
+    fs::create_directories(object_dir);
+
+    std::ofstream out(object_file, std::ios::binary | std::ios::trunc);
+    if (!out.is_open()) {
+        throw std::runtime_error("Error: cannot write object file: " + object_file.string());
+    }
+
+    out.write(reinterpret_cast<const char*>(compressed_file.data()), compressed_file.size());
+    if (!out.good()) {
+        throw std::runtime_error("Error: failed to write object data");
+    }
+    out.close();
+}
+
 int main(int argc, char *argv[])
 {
     // Flush after every std::cout / std::cerr
@@ -149,8 +239,7 @@ int main(int argc, char *argv[])
             return EXIT_FAILURE;
         }
     } else if (args.command == "cat-file" && args.option == "-p") {
-        // Get the blob
-        std::string blob = argv[3];
+        std::string blob{args.arg};
         fs::path blob_path = ".git/objects/" +  blob.substr(0, 2) + + "/" + blob.substr(2);
 
         // Open the file in binary mode
@@ -168,6 +257,20 @@ int main(int argc, char *argv[])
 
         std::cout.write(reinterpret_cast<const char*>(&*content_start), content_size);
         std::cout.flush();
+    } else if (args.command == "hash-object") {
+        std::string file_path{args.arg};
+
+        // Open the file in binary mode
+        auto file_content = read_file(file_path);
+        auto blob = git_blob_buffer(file_content);
+        std::string hash = sha1_hex(blob);
+
+        std::cout << hash << std::endl;
+
+        if (args.option == "-w") {
+            auto compressed_file = compress_file(blob);
+            write_git_object(hash, compressed_file);
+        }
     } else {
         std::cerr << "Unknown command " << args.command << '\n';
         return EXIT_FAILURE;
