@@ -2,11 +2,52 @@
 #include <filesystem>
 #include <fstream>
 #include <string>
+// To handle the CLI
+#include <string_view>
+// To hold files in memory
 #include <vector>
-
+// To compress and decompress blobs
 #include <zlib.h>
 
 namespace fs = std::filesystem;
+
+struct CommandLine {
+    std::string_view command;
+    std::string_view option;
+    std::string_view arg;
+};
+
+// Parse the command line
+CommandLine parse_args(int argc, char* argv[]) {
+    if (argc < 2) {
+        throw std::runtime_error("Usage: my-git-cpp <command> [options] [args]");
+    }
+
+    CommandLine cmd{};
+
+    cmd.command = argv[1];
+
+    if (cmd.command == "init") {
+        if (argc != 2) {
+            throw std::runtime_error("Usage: my-git-cpp init");
+        }
+    } else if (cmd.command == "cat-file") {
+        if (argc != 4) {
+            throw std::runtime_error("Usage: my-git-cpp cat-file -p <hash>");
+        }
+
+        cmd.option = argv[2];
+        cmd.arg = argv[3];
+
+        if (cmd.option != "-p") {
+            throw std::runtime_error("Unknown option for cat-file: " + std::string(cmd.option));
+        }
+    } else {
+        throw std::runtime_error("Unknown command: " + std::string(cmd.command));
+    }
+
+    return cmd;
+}
 
 std::vector<unsigned char> read_file(const fs::path& filepath, std::ios::openmode mode = std::ios::binary) {
     try {
@@ -85,16 +126,9 @@ int main(int argc, char *argv[])
     // You can use print statements as follows for debugging, they'll be visible when running tests.
     std::cerr << "Logs from your program will appear here!\n";
 
-    const char* version = zlibVersion();
+    CommandLine args = parse_args(argc, argv);
 
-    if (argc < 2) {
-        std::cerr << "No command provided.\n";
-        return EXIT_FAILURE;
-    }
-
-    std::string command = argv[1];
-
-    if (command == "init") {
+    if (args.command == "init") {
         try {
             fs::create_directory(".git");
             fs::create_directory(".git/objects");
@@ -114,13 +148,9 @@ int main(int argc, char *argv[])
             std::cerr << e.what() << '\n';
             return EXIT_FAILURE;
         }
-    } else if (command == "cat-file") {
-        if (argc < 3) {
-            std::cerr << "No blob provided.\n";
-            return EXIT_FAILURE;
-        }
+    } else if (args.command == "cat-file" && args.option == "-p") {
         // Get the blob
-        std::string blob = argv[2];
+        std::string blob = argv[3];
         fs::path blob_path = ".git/objects/" +  blob.substr(0, 2) + + "/" + blob.substr(2);
 
         // Open the file in binary mode
@@ -139,7 +169,7 @@ int main(int argc, char *argv[])
         std::cout.write(reinterpret_cast<const char*>(&*content_start), content_size);
         std::cout.flush();
     } else {
-        std::cerr << "Unknown command " << command << '\n';
+        std::cerr << "Unknown command " << args.command << '\n';
         return EXIT_FAILURE;
     }
 
