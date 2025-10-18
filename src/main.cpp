@@ -22,6 +22,83 @@ struct CommandLine {
     std::string_view arg;
 };
 
+class GitObject {
+    public:
+        GitObject() {
+
+        }
+
+        void compress_file(const std::vector<unsigned char>& file) {
+            z_stream zs{};
+            if (deflateInit(&zs, Z_BEST_COMPRESSION) != Z_OK) {
+                throw std::runtime_error("Error: deflateInit failed");
+            }
+
+            zs.next_in = const_cast<Bytef*>(reinterpret_cast<const Bytef*>(file.data()));
+            zs.avail_in = file.size();
+
+            compressed_file.resize(compressBound(file.size()));
+
+            zs.next_out = compressed_file.data();
+            zs.avail_out = compressed_file.size();
+
+            int ret = deflate(&zs, Z_FINISH);
+            if (ret != Z_STREAM_END) {
+                deflateEnd(&zs);
+                throw std::runtime_error("Error: deflate failed");
+            }
+
+            compressed_file.resize(compressed_file.size() - zs.avail_out);
+            deflateEnd(&zs);
+        }
+
+        std::vector<unsigned char> get_compressed_file() {
+            return compressed_file;
+        }
+
+        void decompress_file(const std::vector<unsigned char>& compressed_file) {
+            z_stream zs{};
+
+            zs.next_in = const_cast<Bytef*>(compressed_file.data());
+            zs.avail_in = compressed_file.size();
+
+            if (inflateInit(&zs) != Z_OK) {
+                throw std::runtime_error("Error: inflateInit failed");
+            }
+
+            std::vector<unsigned char> output;
+            unsigned char temp[8192];  // 8 KB chunk buffer
+
+            int ret;
+            do {
+                zs.next_out = temp;
+                zs.avail_out = sizeof(temp);
+
+                ret = inflate(&zs, 0);
+
+                if (decompressed_file.size() < zs.total_out) {
+                    decompressed_file.insert(decompressed_file.end(), temp, temp + (zs.total_out - decompressed_file.size()));
+                }
+
+                if (ret == Z_STREAM_ERROR || ret == Z_DATA_ERROR || ret == Z_MEM_ERROR) {
+                    inflateEnd(&zs);
+                    throw std::runtime_error("Error: zlib decompression failed");
+                }
+
+            } while (ret != Z_STREAM_END);
+
+            inflateEnd(&zs);
+        }
+
+        std::vector<unsigned char> get_decompressed_file() {
+            return decompressed_file;
+        }
+
+    private:
+        std::vector<unsigned char> decompressed_file;
+        std::vector<unsigned char> compressed_file;
+};
+
 // Parse the command line
 CommandLine parse_args(int argc, char* argv[]) {
     if (argc < 2) {
@@ -102,68 +179,6 @@ std::vector<unsigned char> read_file(const fs::path& filepath, std::ios::openmod
     }
 }
 
-std::vector<unsigned char> decompress_file(const std::vector<unsigned char>& compressed_file) {
-    z_stream zs{};
-
-    zs.next_in = const_cast<Bytef*>(compressed_file.data());
-    zs.avail_in = compressed_file.size();
-
-    if (inflateInit(&zs) != Z_OK) {
-        throw std::runtime_error("Error: inflateInit failed");
-    }
-
-    std::vector<unsigned char> output;
-    unsigned char temp[8192];  // 8 KB chunk buffer
-
-    int ret;
-    do {
-        zs.next_out = temp;
-        zs.avail_out = sizeof(temp);
-
-        ret = inflate(&zs, 0);
-
-        if (output.size() < zs.total_out) {
-            output.insert(output.end(), temp, temp + (zs.total_out - output.size()));
-        }
-
-        if (ret == Z_STREAM_ERROR || ret == Z_DATA_ERROR || ret == Z_MEM_ERROR) {
-            inflateEnd(&zs);
-            throw std::runtime_error("Error: zlib decompression failed");
-        }
-
-    } while (ret != Z_STREAM_END);
-
-    inflateEnd(&zs);
-    return output;
-}
-
-std::vector<unsigned char> compress_file(const std::vector<unsigned char>& file) {
-    z_stream zs{};
-    if (deflateInit(&zs, Z_BEST_COMPRESSION) != Z_OK) {
-        throw std::runtime_error("Error: deflateInit failed");
-    }
-
-    zs.next_in = const_cast<Bytef*>(reinterpret_cast<const Bytef*>(file.data()));
-    zs.avail_in = file.size();
-
-    std::vector<unsigned char> output;
-    output.resize(compressBound(file.size()));
-
-    zs.next_out = output.data();
-    zs.avail_out = output.size();
-
-    int ret = deflate(&zs, Z_FINISH);
-    if (ret != Z_STREAM_END) {
-        deflateEnd(&zs);
-        throw std::runtime_error("Error: deflate failed");
-    }
-
-    output.resize(output.size() - zs.avail_out);
-    deflateEnd(&zs);
-
-    return output;
-}
-
 std::vector<unsigned char> git_blob_buffer(const std::vector<unsigned char>& content) {
     std::ostringstream header;
     header << "blob " << content.size() << '\0';
@@ -240,11 +255,13 @@ int main(int argc, char *argv[])
         }
     } else if (args.command == "cat-file" && args.option == "-p") {
         std::string blob{args.arg};
+        GitObject git_blob{};
         fs::path blob_path = ".git/objects/" +  blob.substr(0, 2) + + "/" + blob.substr(2);
 
         // Open the file in binary mode
         auto compressed = read_file(blob_path);
-        auto decompressed = decompress_file(compressed);
+        git_blob.decompress_file(compressed);
+        auto decompressed = git_blob.get_decompressed_file();
 
         // Find the first '\0' — this separates header from data
         auto null_pos = std::find(decompressed.begin(), decompressed.end(), '\0');
@@ -259,6 +276,7 @@ int main(int argc, char *argv[])
         std::cout.flush();
     } else if (args.command == "hash-object") {
         std::string file_path{args.arg};
+        GitObject git_blob{};
 
         // Open the file in binary mode
         auto file_content = read_file(file_path);
@@ -268,7 +286,8 @@ int main(int argc, char *argv[])
         std::cout << hash << std::endl;
 
         if (args.option == "-w") {
-            auto compressed_file = compress_file(blob);
+            git_blob.compress_file(blob);
+            auto compressed_file = git_blob.get_compressed_file();
             write_git_object(hash, compressed_file);
         }
     } else {
