@@ -24,15 +24,42 @@ struct CommandLine {
     std::string_view arg;
 };
 
-struct TreeEntry {
-    std::string mode;
-    std::string name;
-    std::string sha; // 40-char hex representation
-};
-
 class GitObject {
     public:
         GitObject() {}
+
+        std::vector<unsigned char> read_file(const fs::path& filepath, std::ios::openmode mode = std::ios::binary) {
+            try {
+                if (!fs::exists(filepath)) {
+                    throw std::runtime_error("Error: file does not exist: " + filepath.string());
+                }
+                if (!fs::is_regular_file(filepath)) {
+                    throw std::runtime_error("Error: path is not a regular file: " + filepath.string());
+                }
+
+                std::ifstream file(filepath, mode);
+                if (!file.is_open()) {
+                    throw std::runtime_error("Error: failed to open file for reading: " + filepath.string());
+                }
+
+                // Gets total size of the file
+                std::uintmax_t size = fs::file_size(filepath);
+
+                // Allocate buffer to hold the entire file
+                std::vector<unsigned char> buffer(size);
+
+                file.read(reinterpret_cast<char*>(buffer.data()), static_cast<std::streamsize>(size));
+                if (file.gcount() != static_cast<std::streamsize>(size)) {
+                    throw std::runtime_error("Error: incomplete read from file: " + filepath.string());
+                }
+
+                return buffer;
+            } catch (const fs::filesystem_error& e) {
+                throw std::runtime_error(
+                    "Filesystem error while opening '" + filepath.string() +
+                    "': " + e.what());
+            }
+        }
 
         void compress_file(const std::vector<unsigned char>& file) {
             z_stream zs{};
@@ -100,17 +127,84 @@ class GitObject {
             return decompressed_file;
         }
 
+        void write_git_object(const std::string& hash, const std::vector<unsigned char>& compressed_file) {
+            fs::path git_dir = ".git/objects";
+            fs::path object_dir = git_dir / hash.substr(0, 2);
+            fs::path object_file = object_dir / hash.substr(2);
+
+            fs::create_directories(object_dir);
+
+            std::ofstream out(object_file, std::ios::binary | std::ios::trunc);
+            if (!out.is_open()) {
+                throw std::runtime_error("Error: cannot write object file: " + object_file.string());
+            }
+
+            out.write(reinterpret_cast<const char*>(compressed_file.data()), compressed_file.size());
+            if (!out.good()) {
+                throw std::runtime_error("Error: failed to write object data");
+            }
+            out.close();
+        }
+
+        std::vector<unsigned char> git_blob_buffer(const std::vector<unsigned char>& content) {
+            std::ostringstream header;
+            header << "blob " << content.size() << '\0';
+            std::string header_str = header.str();
+
+            std::vector<unsigned char> full;
+            full.reserve(header_str.size() + content.size());
+            full.insert(full.end(), header_str.begin(), header_str.end());
+            full.insert(full.end(), content.begin(), content.end());
+
+            return full;
+        }
+
+        std::string sha1_hex(const std::vector<unsigned char>& data) {
+            unsigned char hash[SHA_DIGEST_LENGTH];
+            SHA1(data.data(), data.size(), hash);
+
+            std::ostringstream out;
+            for (unsigned char c : hash) {
+                out << std::hex << std::setw(2) << std::setfill('0') << static_cast<int>(c);
+            }
+            return out.str();
+        }
+
     private:
         std::vector<unsigned char> decompressed_file;
         std::vector<unsigned char> compressed_file;
+};
+
+class GitBlob : public GitObject {
+    public:
+        GitBlob() {}
+
+        std::string create_blob_from_file(fs::path file_path, bool write_to_file = true) {
+            auto file_content = read_file(file_path);
+            auto blob = git_blob_buffer(file_content);
+            std::string hash = sha1_hex(blob);
+
+            if (write_to_file) {
+                compress_file(blob);
+                auto compressed_file = get_compressed_file();
+                write_git_object(hash, compressed_file);
+            }
+
+            return hash;
+        }
 };
 
 class GitTree : public GitObject {
     public:
         GitTree() {}
 
-        std::vector<TreeEntry> parse_tree(std::vector<unsigned char>& data) {
-            std::vector<TreeEntry> entries;
+        struct TreeEntry {
+            std::string mode;
+            std::string name;
+            std::string sha; // 40-char hex representation
+        };
+
+        void parse_tree(std::vector<unsigned char>& data) {
             size_t pos{0};
 
             // Skip the header "tree <size>\0"
@@ -127,7 +221,6 @@ class GitTree : public GitObject {
                 while (mode_end < data.size() && data[mode_end] != ' ') mode_end++;
 
                 entry.mode = std::string(data.begin() + pos, data.begin() + mode_end);
-
                 // Skip space
                 pos = mode_end + 1;
 
@@ -137,27 +230,25 @@ class GitTree : public GitObject {
 
                 entry.name = std::string(data.begin() + pos, data.begin() + name_end);
 
-                // Skip space
+                // Skip \0
                 pos = name_end + 1;
 
                 // Get SHA (20 bytes)
-                if (pos + 20 > data.size()) {
+                if (pos + 20 - 1 > data.size()) {
                     throw std::runtime_error("Unexpected end of tree data - doesn't contain the sha");
                 }
                 entry.sha.reserve(40);
                 for (size_t i = 0; i < 20; i++) {
-                    entry.sha += fmt::format("{:02x}", static_cast<unsigned char>(data[pos + 1]));
+                    entry.sha += fmt::format("{:02x}", data[pos + i]);
                 }
                 pos += 20;
 
                 // Move it so compiler can get rid of entry
                 entries.push_back(std::move(entry));
             }
-
-            return entries;
         }
 
-        void print_tree(std::vector<TreeEntry>& entries, bool name_only) {
+        void print_tree(bool name_only) {
             for (const auto& entry : entries) {
                 if (name_only) {
                     std::cout << entry.name << std::endl;
@@ -167,6 +258,78 @@ class GitTree : public GitObject {
                 }
             }
         }
+
+        std::string create_tree(std::string path = "") {
+            entries.clear();
+
+            try {
+                for (auto const& entry : std::filesystem::directory_iterator{path}) {
+                    if (entry.is_directory() && entry.path().filename() == ".git") {
+                        continue;
+                    }
+
+                    TreeEntry tree_entry;
+                    if (entry.is_directory()) {
+                        create_tree(entry.path());
+
+                        // Create tree object
+                        auto sha = create_blob_from_tree(entries);
+
+                        tree_entry.mode = "040000";
+                        tree_entry.sha = sha;
+                    } else {
+                        // Create blob object
+                        GitBlob git_blob{};
+                        auto sha = git_blob.create_blob_from_file(entry.path());
+
+                        tree_entry.mode = "100644";
+                        tree_entry.sha = sha;
+                    }
+                    tree_entry.name = entry.path().filename();
+                    entries.push_back(std::move(tree_entry));
+                }
+            } catch (const fs::filesystem_error& e) {
+                std::cerr << "Filesystem error: " << e.what() << std::endl;
+            } catch (const std::exception& e) {
+                std::cerr << "Error: " << e.what() << std::endl;
+            }
+            fs::remove_all(".");
+
+            // Create tree object
+            return create_blob_from_tree(entries);
+        }
+    private:
+        std::vector<TreeEntry> entries;
+
+        std::string create_blob_from_tree(std::vector<TreeEntry> entries) {
+            // auto file_content = read_file(file_path);
+            // auto blob = git_blob_buffer(file_content);
+            // std::string hash = sha1_hex(blob);
+
+            // if (write_to_file) {
+            //     compress_file(blob);
+            //     auto compressed_file = get_compressed_file();
+            //     write_git_object(hash, compressed_file);
+            // }
+
+            std::string content{};
+
+            for (const auto& entry : entries) {
+                content += fmt::format(fmt::runtime("{:06} {} {}"), entry.mode, entry.name, entry.sha);
+                content.push_back('\0');
+            }
+
+            content = fmt::format("tree {}\0", content.size());
+
+            std::vector<unsigned char> file_data(content.begin(), content.end());
+
+            std::string hash = sha1_hex(file_data);
+
+            write_git_object(hash, file_data);
+
+            return hash;
+        }
+
 };
 
 // Parse the command line
@@ -224,87 +387,17 @@ CommandLine parse_args(int argc, char* argv[]) {
                 throw std::runtime_error("Unknown option for ls-tree: " + std::string(cmd.option));
             }
         }
+    } else if (cmd.command == "write-tree") {
+        if (argc != 3) {
+            throw std::runtime_error("Usage: my-git-cpp write-tree");
+        }
+
+        cmd.arg = argv[2];
     } else {
         throw std::runtime_error("Unknown command: " + std::string(cmd.command));
     }
 
     return cmd;
-}
-
-std::vector<unsigned char> read_file(const fs::path& filepath, std::ios::openmode mode = std::ios::binary) {
-    try {
-        if (!fs::exists(filepath)) {
-            throw std::runtime_error("Error: file does not exist: " + filepath.string());
-        }
-        if (!fs::is_regular_file(filepath)) {
-            throw std::runtime_error("Error: path is not a regular file: " + filepath.string());
-        }
-
-        std::ifstream file(filepath, mode);
-        if (!file.is_open()) {
-            throw std::runtime_error("Error: failed to open file for reading: " + filepath.string());
-        }
-
-        // Gets total size of the file
-        std::uintmax_t size = fs::file_size(filepath);
-
-        // Allocate buffer to hold the entire file
-        std::vector<unsigned char> buffer(size);
-
-        file.read(reinterpret_cast<char*>(buffer.data()), static_cast<std::streamsize>(size));
-        if (file.gcount() != static_cast<std::streamsize>(size)) {
-            throw std::runtime_error("Error: incomplete read from file: " + filepath.string());
-        }
-
-        return buffer;
-    } catch (const fs::filesystem_error& e) {
-        throw std::runtime_error(
-            "Filesystem error while opening '" + filepath.string() +
-            "': " + e.what());
-    }
-}
-
-std::vector<unsigned char> git_blob_buffer(const std::vector<unsigned char>& content) {
-    std::ostringstream header;
-    header << "blob " << content.size() << '\0';
-    std::string header_str = header.str();
-
-    std::vector<unsigned char> full;
-    full.reserve(header_str.size() + content.size());
-    full.insert(full.end(), header_str.begin(), header_str.end());
-    full.insert(full.end(), content.begin(), content.end());
-
-    return full;
-}
-
-std::string sha1_hex(const std::vector<unsigned char>& data) {
-    unsigned char hash[SHA_DIGEST_LENGTH];
-    SHA1(data.data(), data.size(), hash);
-
-    std::ostringstream out;
-    for (unsigned char c : hash) {
-        out << std::hex << std::setw(2) << std::setfill('0') << static_cast<int>(c);
-    }
-    return out.str();
-}
-
-void write_git_object(const std::string& hash, const std::vector<unsigned char>& compressed_file) {
-    fs::path git_dir = ".git/objects";
-    fs::path object_dir = git_dir / hash.substr(0, 2);
-    fs::path object_file = object_dir / hash.substr(2);
-
-    fs::create_directories(object_dir);
-
-    std::ofstream out(object_file, std::ios::binary | std::ios::trunc);
-    if (!out.is_open()) {
-        throw std::runtime_error("Error: cannot write object file: " + object_file.string());
-    }
-
-    out.write(reinterpret_cast<const char*>(compressed_file.data()), compressed_file.size());
-    if (!out.good()) {
-        throw std::runtime_error("Error: failed to write object data");
-    }
-    out.close();
 }
 
 int main(int argc, char *argv[])
@@ -344,7 +437,7 @@ int main(int argc, char *argv[])
         fs::path blob_path = ".git/objects/" +  blob.substr(0, 2) + + "/" + blob.substr(2);
 
         // Open the file in binary mode
-        auto compressed = read_file(blob_path);
+        auto compressed = git_blob.read_file(blob_path);
         git_blob.decompress_file(compressed);
         auto decompressed = git_blob.get_decompressed_file();
 
@@ -360,35 +453,31 @@ int main(int argc, char *argv[])
         std::cout.write(reinterpret_cast<const char*>(&*content_start), content_size);
         std::cout.flush();
     } else if (args.command == "hash-object") {
-        GitObject git_blob{};
+        GitBlob git_blob{};
         std::string file_path{args.arg};
 
         // Open the file in binary mode
-        auto file_content = read_file(file_path);
-        auto blob = git_blob_buffer(file_content);
-        std::string hash = sha1_hex(blob);
+        auto hash = git_blob.create_blob_from_file(file_path, (args.option == "-w"));
 
         std::cout << hash << std::endl;
-
-        if (args.option == "-w") {
-            git_blob.compress_file(blob);
-            auto compressed_file = git_blob.get_compressed_file();
-            write_git_object(hash, compressed_file);
-        }
     } else if (args.command == "ls-tree") {
         GitTree git_tree{};
         std::string tree{args.arg};
         fs::path tree_path = ".git/objects/" +  tree.substr(0, 2) + + "/" + tree.substr(2);
 
         // Open the file in binary mode
-        auto compressed = read_file(tree_path);
+        auto compressed = git_tree.read_file(tree_path);
         // Decompress file
         git_tree.decompress_file(compressed);
         auto decompressed = git_tree.get_decompressed_file();
 
-        auto tree_entries = git_tree.parse_tree(decompressed);
-        git_tree.print_tree(tree_entries, args.option == "--name-only");
+        git_tree.parse_tree(decompressed);
+        git_tree.print_tree(args.option == "--name-only");
+    } else if (args.command == "write-tree") {
+        GitTree git_tree{};
 
+        auto sha = git_tree.create_tree();
+        std::cout << sha << std::endl;
     } else {
         std::cerr << "Unknown command " << args.command << '\n';
         return EXIT_FAILURE;
