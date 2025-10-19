@@ -15,6 +15,8 @@
 #include <openssl/sha.h>
 // For the format method
 #include <fmt/core.h>
+// For sorting tree
+#include <algorithm>
 
 namespace fs = std::filesystem;
 
@@ -146,9 +148,9 @@ class GitObject {
             out.close();
         }
 
-        std::vector<unsigned char> git_blob_buffer(const std::vector<unsigned char>& content) {
+        std::vector<unsigned char> git_blob_buffer(std::string obj_type, const std::vector<unsigned char>& content) {
             std::ostringstream header;
-            header << "blob " << content.size() << '\0';
+            header << obj_type << " " << content.size() << '\0';
             std::string header_str = header.str();
 
             std::vector<unsigned char> full;
@@ -181,7 +183,7 @@ class GitBlob : public GitObject {
 
         std::string create_blob_from_file(fs::path file_path, bool write_to_file = true) {
             auto file_content = read_file(file_path);
-            auto blob = git_blob_buffer(file_content);
+            auto blob = git_blob_buffer("blob", file_content);
             std::string hash = sha1_hex(blob);
 
             if (write_to_file) {
@@ -260,72 +262,73 @@ class GitTree : public GitObject {
         }
 
         std::string create_tree(std::string path = "") {
-            entries.clear();
+            std::vector<TreeEntry> local_tree;
 
             try {
                 for (auto const& entry : std::filesystem::directory_iterator{path}) {
-                    if (entry.is_directory() && entry.path().filename() == ".git") {
-                        continue;
-                    }
+                    if (entry.is_directory() && entry.path().filename() == ".git") continue;
 
                     TreeEntry tree_entry;
+                    tree_entry.name = entry.path().filename();
+
                     if (entry.is_directory()) {
-                        create_tree(entry.path());
+                        auto subtree_sha = create_tree(entry.path());
 
-                        // Create tree object
-                        auto sha = create_blob_from_tree(entries);
-
-                        tree_entry.mode = "040000";
-                        tree_entry.sha = sha;
+                        tree_entry.mode = "40000";
+                        tree_entry.sha = subtree_sha;
                     } else {
                         // Create blob object
                         GitBlob git_blob{};
-                        auto sha = git_blob.create_blob_from_file(entry.path());
+                        auto blob_sha = git_blob.create_blob_from_file(entry.path());
 
                         tree_entry.mode = "100644";
-                        tree_entry.sha = sha;
+                        tree_entry.sha = blob_sha;
                     }
-                    tree_entry.name = entry.path().filename();
-                    entries.push_back(std::move(tree_entry));
+                    local_tree.push_back(std::move(tree_entry));
                 }
             } catch (const fs::filesystem_error& e) {
                 std::cerr << "Filesystem error: " << e.what() << std::endl;
             } catch (const std::exception& e) {
                 std::cerr << "Error: " << e.what() << std::endl;
             }
-            fs::remove_all(".");
+
+            // Git sorts entries by name byte order (same as strcmp)
+            std::sort(local_tree.begin(), local_tree.end(),
+                    [](const TreeEntry& a, const TreeEntry& b) { return a.name < b.name; });
+
+            // Cache the result
+            entries = local_tree;
 
             // Create tree object
-            return create_blob_from_tree(entries);
+            return create_blob_from_tree(local_tree);
         }
     private:
         std::vector<TreeEntry> entries;
 
         std::string create_blob_from_tree(std::vector<TreeEntry> entries) {
-            // auto file_content = read_file(file_path);
-            // auto blob = git_blob_buffer(file_content);
-            // std::string hash = sha1_hex(blob);
-
-            // if (write_to_file) {
-            //     compress_file(blob);
-            //     auto compressed_file = get_compressed_file();
-            //     write_git_object(hash, compressed_file);
-            // }
-
             std::string content{};
 
             for (const auto& entry : entries) {
-                content += fmt::format(fmt::runtime("{:06} {} {}"), entry.mode, entry.name, entry.sha);
+                // mode + space + name + null terminator
+                content += entry.mode + " " + entry.name;
                 content.push_back('\0');
+
+                // append SHA as 20 raw bytes (binary)
+                std::string sha_bin;
+                for (size_t i = 0; i < 40; i += 2) {
+                    std::string byte_str = entry.sha.substr(i, 2);
+                    unsigned char byte = static_cast<unsigned char>(std::stoi(byte_str, nullptr, 16));
+                    sha_bin.push_back(byte);
+                }
+                content += sha_bin;
             }
 
-            content = fmt::format("tree {}\0", content.size());
+            std::vector<unsigned char> file_content(content.begin(), content.end());
+            auto blob = git_blob_buffer("tree", file_content);
+            std::string hash = sha1_hex(blob);
 
-            std::vector<unsigned char> file_data(content.begin(), content.end());
-
-            std::string hash = sha1_hex(file_data);
-
-            write_git_object(hash, file_data);
+            compress_file(blob);
+            write_git_object(hash, get_compressed_file());
 
             return hash;
         }
@@ -388,11 +391,9 @@ CommandLine parse_args(int argc, char* argv[]) {
             }
         }
     } else if (cmd.command == "write-tree") {
-        if (argc != 3) {
+        if (argc != 2) {
             throw std::runtime_error("Usage: my-git-cpp write-tree");
         }
-
-        cmd.arg = argv[2];
     } else {
         throw std::runtime_error("Unknown command: " + std::string(cmd.command));
     }
@@ -476,7 +477,7 @@ int main(int argc, char *argv[])
     } else if (args.command == "write-tree") {
         GitTree git_tree{};
 
-        auto sha = git_tree.create_tree();
+        auto sha = git_tree.create_tree(".");
         std::cout << sha << std::endl;
     } else {
         std::cerr << "Unknown command " << args.command << '\n';
