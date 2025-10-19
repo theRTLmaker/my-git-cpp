@@ -13,6 +13,8 @@
 // For SHA's handling
 #include <stdexcept>
 #include <openssl/sha.h>
+// For the format method
+#include <fmt/core.h>
 
 namespace fs = std::filesystem;
 
@@ -22,11 +24,15 @@ struct CommandLine {
     std::string_view arg;
 };
 
+struct TreeEntry {
+    std::string mode;
+    std::string name;
+    std::string sha; // 40-char hex representation
+};
+
 class GitObject {
     public:
-        GitObject() {
-
-        }
+        GitObject() {}
 
         void compress_file(const std::vector<unsigned char>& file) {
             z_stream zs{};
@@ -99,6 +105,70 @@ class GitObject {
         std::vector<unsigned char> compressed_file;
 };
 
+class GitTree : public GitObject {
+    public:
+        GitTree() {}
+
+        std::vector<TreeEntry> parse_tree(std::vector<unsigned char>& data) {
+            std::vector<TreeEntry> entries;
+            size_t pos{0};
+
+            // Skip the header "tree <size>\0"
+            while (pos < data.size() && data[pos] != '\0') pos++;
+            // Skip the null char as well
+            pos++;
+
+            // Parse each line as a tree entry
+            while (pos < data.size()) {
+                TreeEntry entry;
+
+                // Get mode
+                size_t mode_end{pos};
+                while (mode_end < data.size() && data[mode_end] != ' ') mode_end++;
+
+                entry.mode = std::string(data.begin() + pos, data.begin() + mode_end);
+
+                // Skip space
+                pos = mode_end + 1;
+
+                // Get name
+                size_t name_end{pos};
+                while (name_end < data.size() && data[name_end] != '\0') name_end++;
+
+                entry.name = std::string(data.begin() + pos, data.begin() + name_end);
+
+                // Skip space
+                pos = name_end + 1;
+
+                // Get SHA (20 bytes)
+                if (pos + 20 > data.size()) {
+                    throw std::runtime_error("Unexpected end of tree data - doesn't contain the sha");
+                }
+                entry.sha.reserve(40);
+                for (size_t i = 0; i < 20; i++) {
+                    entry.sha += fmt::format("{:02x}", static_cast<unsigned char>(data[pos + 1]));
+                }
+                pos += 20;
+
+                // Move it so compiler can get rid of entry
+                entries.push_back(std::move(entry));
+            }
+
+            return entries;
+        }
+
+        void print_tree(std::vector<TreeEntry>& entries, bool name_only) {
+            for (const auto& entry : entries) {
+                if (name_only) {
+                    std::cout << entry.name << std::endl;
+                } else {
+                    std::string entry_type = (entry.mode == "040000") ? "tree" : "blob";
+                    std::cout << std::setw(6) << entry.mode << " " << entry_type << " " << entry.sha << "\t" << entry.name << std::endl;
+                }
+            }
+        }
+};
+
 // Parse the command line
 CommandLine parse_args(int argc, char* argv[]) {
     if (argc < 2) {
@@ -137,6 +207,21 @@ CommandLine parse_args(int argc, char* argv[]) {
 
             if (cmd.option != "-w") {
                 throw std::runtime_error("Unknown option for hash-object: " + std::string(cmd.option));
+            }
+        }
+    } else if (cmd.command == "ls-tree") {
+        if (!(3 <= argc && argc <= 4)) {
+            throw std::runtime_error("Usage: my-git-cpp ls-tree [--name-only] <tree_sha>");
+        }
+
+        if (argc == 3) {
+            cmd.arg = argv[2];
+        } else {
+            cmd.option = argv[2];
+            cmd.arg = argv[3];
+
+            if (cmd.option != "--name-only") {
+                throw std::runtime_error("Unknown option for ls-tree: " + std::string(cmd.option));
             }
         }
     } else {
@@ -254,8 +339,8 @@ int main(int argc, char *argv[])
             return EXIT_FAILURE;
         }
     } else if (args.command == "cat-file" && args.option == "-p") {
-        std::string blob{args.arg};
         GitObject git_blob{};
+        std::string blob{args.arg};
         fs::path blob_path = ".git/objects/" +  blob.substr(0, 2) + + "/" + blob.substr(2);
 
         // Open the file in binary mode
@@ -275,8 +360,8 @@ int main(int argc, char *argv[])
         std::cout.write(reinterpret_cast<const char*>(&*content_start), content_size);
         std::cout.flush();
     } else if (args.command == "hash-object") {
-        std::string file_path{args.arg};
         GitObject git_blob{};
+        std::string file_path{args.arg};
 
         // Open the file in binary mode
         auto file_content = read_file(file_path);
@@ -290,6 +375,20 @@ int main(int argc, char *argv[])
             auto compressed_file = git_blob.get_compressed_file();
             write_git_object(hash, compressed_file);
         }
+    } else if (args.command == "ls-tree") {
+        GitTree git_tree{};
+        std::string tree{args.arg};
+        fs::path tree_path = ".git/objects/" +  tree.substr(0, 2) + + "/" + tree.substr(2);
+
+        // Open the file in binary mode
+        auto compressed = read_file(tree_path);
+        // Decompress file
+        git_tree.decompress_file(compressed);
+        auto decompressed = git_tree.get_decompressed_file();
+
+        auto tree_entries = git_tree.parse_tree(decompressed);
+        git_tree.print_tree(tree_entries, args.option == "--name-only");
+
     } else {
         std::cerr << "Unknown command " << args.command << '\n';
         return EXIT_FAILURE;
