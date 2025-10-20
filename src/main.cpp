@@ -17,6 +17,9 @@
 #include <fmt/core.h>
 // For sorting tree
 #include <algorithm>
+// For commit timestamp
+#include <chrono>
+#include <format>
 
 namespace fs = std::filesystem;
 
@@ -24,6 +27,7 @@ struct CommandLine {
     std::string_view command;
     std::string_view option;
     std::string_view arg;
+    std::string_view msg;
 };
 
 class GitObject {
@@ -335,6 +339,68 @@ class GitTree : public GitObject {
 
 };
 
+class GitCommit : public GitObject {
+    public:
+        GitCommit() {}
+
+        std::string make_author_time()
+        {
+            using namespace std::chrono;
+            auto now = system_clock::now();
+            std::time_t timestamp = system_clock::to_time_t(now);
+
+            std::tm local_tm = *std::localtime(&timestamp);
+            std::tm utc_tm   = *std::gmtime(&timestamp);
+            int utc_offset_sec = static_cast<int>(std::difftime(std::mktime(&local_tm), std::mktime(&utc_tm)));
+
+            int hours = std::abs(utc_offset_sec) / 3600;
+            int mins  = (std::abs(utc_offset_sec) % 3600) / 60;
+            char sign = utc_offset_sec >= 0 ? '+' : '-';
+
+            return std::format("{} {}{:02}{:02}", timestamp, sign, hours, mins);
+        }
+
+        std::string make_commit_msg(const std::string& commit_sha,
+                                    const std::string& parent_sha,
+                                    const std::string& commit_msg) {
+            const std::string author = "Francisco Mendes <email@git.com>";
+            const std::string author_time = make_author_time();
+
+            std::string parent_line;
+            if (!parent_sha.empty())
+                parent_line = std::format("parent {}\n", parent_sha);
+
+            return std::format(
+                "tree {}\n"
+                "{}"
+                "author {} {}\n"
+                "committer {} {}\n"
+                "\n"
+                "{}\n",
+                commit_sha,
+                parent_line,
+                author, author_time,
+                author, author_time,
+                commit_msg
+            );
+        }
+
+        std::string make_commit(const std::string& commit_sha,
+                                    const std::string& parent_sha,
+                                    const std::string& commit_msg) {
+            std::string commit{make_commit_msg(commit_sha, parent_sha, commit_msg)};
+
+            std::vector<unsigned char> file_content(commit.begin(), commit.end());
+            auto blob = git_blob_buffer("commit", file_content);
+            std::string hash = sha1_hex(blob);
+
+            compress_file(blob);
+            write_git_object(hash, get_compressed_file());
+
+            return hash;
+        }
+};
+
 // Parse the command line
 CommandLine parse_args(int argc, char* argv[]) {
     if (argc < 2) {
@@ -394,12 +460,32 @@ CommandLine parse_args(int argc, char* argv[]) {
         if (argc != 2) {
             throw std::runtime_error("Usage: my-git-cpp write-tree");
         }
+    } else if (cmd.command == "commit-tree") {
+        if (argc != 7) {
+            throw std::runtime_error("Usage: my-git-cpp commit-tree <tree_sha> -p <commit_sha> -m <message>");
+        }
+
+        std::string arg_checker;
+        arg_checker = argv[3];
+        if (arg_checker != "-p") {
+            throw std::runtime_error("Unknown option for commit-tree: " + std::string(cmd.option));
+        }
+
+        arg_checker = argv[5];
+        if (arg_checker != "-m") {
+            throw std::runtime_error("Unknown option for commit-tree: " + std::string(cmd.option));
+        }
+
+        cmd.option = argv[2];
+        cmd.arg = argv[4];
+        cmd.msg = argv[6];
     } else {
         throw std::runtime_error("Unknown command: " + std::string(cmd.command));
     }
 
     return cmd;
 }
+
 
 int main(int argc, char *argv[])
 {
@@ -478,6 +564,15 @@ int main(int argc, char *argv[])
         GitTree git_tree{};
 
         auto sha = git_tree.create_tree(".");
+        std::cout << sha << std::endl;
+    } else if (args.command == "commit-tree") {
+        std::string commit_sha{args.option};
+        std::string parent_sha{args.arg};
+        std::string commit_msg{args.msg};
+
+        GitCommit git_commit{};
+
+        auto sha = git_commit.make_commit(commit_sha, parent_sha, commit_msg);
         std::cout << sha << std::endl;
     } else {
         std::cerr << "Unknown command " << args.command << '\n';
